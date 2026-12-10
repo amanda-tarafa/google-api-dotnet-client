@@ -227,6 +227,7 @@ namespace Google.Apis.Upload
         class ServerErrorCallback : IHttpUnsuccessfulResponseHandler, IHttpExceptionHandler
         {
             private ResumableUpload Owner { get; set; }
+            internal bool StatusQueryIssued { get; private set; }
 
             /// <summary>
             /// Constructs a new callback and register it as unsuccessful response handler and exception handler on the 
@@ -276,6 +277,7 @@ namespace Google.Apis.Upload
             /// <summary>Changes the request in order to resume the interrupted upload.</summary>
             private bool OnServerError(HttpRequestMessage request)
             {
+                StatusQueryIssued = true;
                 // Clear all headers and set Content-Range and Content-Length headers.
                 var range = String.Format("bytes */{0}", Owner.StreamLength < 0 ? "*" : Owner.StreamLength.ToString());
                 request.Headers.Clear();
@@ -554,7 +556,7 @@ namespace Google.Apis.Upload
                 response = await HttpClient.SendAsync(request, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (await HandleResponse(response).ConfigureAwait(false))
+                if (await HandleResponse(response, isStatusQuery: true, hasClientSentBound: false).ConfigureAwait(false))
                 {
                     // All the media was successfully upload.
                     UpdateProgress(new ResumableUploadProgress(UploadStatus.Completed, BytesServerReceived));
@@ -634,7 +636,8 @@ namespace Google.Apis.Upload
                     BaseUri = UploadUri,
                     Method = HttpConsts.Put
                 }.CreateRequest();
-            new ServerErrorCallback(this).AddToRequest(request);
+            var errorCallback = new ServerErrorCallback(this);
+            errorCallback.AddToRequest(request);
 
             // Prepare next chunk to send, populating the Buffer property. (This may reuse an existing
             // buffer, or create a new one.)
@@ -660,7 +663,10 @@ namespace Google.Apis.Upload
             long bytesServerReceivedBefore = BytesServerReceived;
             HttpResponseMessage response = await HttpClient.SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
-            var completed = await HandleResponse(response).ConfigureAwait(false);
+            var completed = await HandleResponse(
+                response,
+                isStatusQuery: errorCallback.StatusQueryIssued,
+                hasClientSentBound: true).ConfigureAwait(false);
             long bytesServerReceivedAfter = BytesServerReceived;
 
             int bytesReceivedFromChunk = (int) (bytesServerReceivedAfter - bytesServerReceivedBefore);
@@ -678,7 +684,7 @@ namespace Google.Apis.Upload
 
         /// <summary>Handles a media upload HTTP response.</summary>
         /// <returns><c>True</c> if the entire media has been completely uploaded.</returns>
-        private async Task<bool> HandleResponse(HttpResponseMessage response)
+        private async Task<bool> HandleResponse(HttpResponseMessage response, bool isStatusQuery, bool hasClientSentBound)
         {
             if (response.IsSuccessStatusCode)
             {
@@ -687,9 +693,13 @@ namespace Google.Apis.Upload
             }
             else if (response.StatusCode == (HttpStatusCode)308)
             {
+                if (StreamLength == 0)
+                {
+                    throw new InvalidOperationException("Received unexpected 308 status for a zero-byte upload.");
+                }
+
                 // The upload protocol uses 308 to indicate that there is more data expected from the server.
-                // If the server has received no bytes, it indicates this by not including
-                // a Range header in the response..
+                // On a status query (bytes */*), a missing Range header means 0 bytes have been received.
                 long nextByte = 0;
                 if (response.Headers.TryGetValues("Range", out var rangeValues))
                 {
@@ -704,6 +714,36 @@ namespace Google.Apis.Upload
                         throw new InvalidOperationException("The upload response contains an invalid Range header.");
                     }
                 }
+                else if (!isStatusQuery)
+                {
+                    throw new InvalidOperationException("The upload response is missing a Range header.");
+                }
+
+                if (isStatusQuery)
+                {
+                    if (nextByte < BytesServerReceived)
+                    {
+                        throw new InvalidOperationException("The upload response Range header regressed.");
+                    }
+                }
+                else
+                {
+                    if (nextByte <= BytesServerReceived)
+                    {
+                        throw new InvalidOperationException("The upload response Range header did not advance.");
+                    }
+                }
+
+                if (hasClientSentBound && nextByte > BytesClientSent)
+                {
+                    throw new InvalidOperationException("The upload response Range header exceeds bytes sent.");
+                }
+
+                if (StreamLength > 0 && nextByte == StreamLength)
+                {
+                    throw new InvalidOperationException("The upload response returned 308 for a completed upload.");
+                }
+
                 BytesServerReceived = nextByte;
                 Logger.Debug("MediaUpload[{0}] - {1} Bytes were sent successfully", UploadUri, BytesServerReceived);
                 return false;
